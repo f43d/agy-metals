@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check AI rules sync
+        run: python3 scripts/check_rules_sync.py
+      - name: Run Precious Metals offline unit & integration tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Smoke test pure-stdlib Tailwind Engine (Gold, Silver, Gold vs Silver)
+        run: |
+          python3 scripts/verify_metals_metrics.py \
+            --asset XAU \
+            --macro tests/fixtures/sample_macro.json \
+            --cot tests/fixtures/sample_cot_xau.json \
+            --physical tests/fixtures/sample_physical_xau.json \
+            --output /tmp/xau_ci.json
+          python3 scripts/verify_metals_metrics.py \
+            --asset XAG \
+            --macro tests/fixtures/sample_macro.json \
+            --cot tests/fixtures/sample_cot_xag.json \
+            --physical tests/fixtures/sample_physical_xag.json \
+            --output /tmp/xag_ci.json
+          python3 scripts/verify_metals_metrics.py \
+            --asset XAU_vs_XAG \
+            --macro tests/fixtures/sample_macro.json \
+            --cot tests/fixtures/sample_cot_xau.json \
+            --cot-silver tests/fixtures/sample_cot_xag.json \
+            --physical tests/fixtures/sample_physical_xau.json \
+            --physical-silver tests/fixtures/sample_physical_xag.json \
+            --output /tmp/pair_ci.json
+      - name: Verify end-of-day snapshot script
+        run: python3 scripts/end-of-day.py --markdown > /dev/null

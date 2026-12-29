@@ -1,0 +1,39 @@
+{
+  "schema_version": "1.0.0",
+  "updated_at": "2026-12-29",
+  "staleness_days_limit": 180,
+  "notes": "Low-frequency structural benchmarks refreshed quarterly (WGC Gold Demand Trends, Metals Focus AISC) and annually (Silver Institute World Silver Survey). Always cite vintage_as_of in reports; never treat stale benchmarks as live spot data.",
+  "gold": {
+    "central_bank_net_purchases_tonnes_ttm": 1037.4,
+    "central_bank_3y_avg_tonnes": 1045.0,
+    "central_bank_pre2022_10y_avg_tonnes": 473.0,
+    "central_bank_vintage_as_of": "2026-Q3",
+    "central_bank_source": "World Gold Council (Gold Demand Trends)",
+    "aisc_global_median_usd_oz": 1410.0,
+    "aisc_global_p90_usd_oz": 1785.0,
+    "aisc_vintage_as_of": "2026-Q3",
+    "aisc_source": "World Gold Council / Metals Focus Gold Mine Cost Service",
+    "mine_supply_tonnes_annual": 3660.0,
+    "recycling_supply_tonnes_annual": 1350.0,
+    "total_demand_tonnes_annual": 4950.0,
+    "bar_coin_demand_tonnes_annual": 1190.0
+  },
+  "silver": {
+    "supply_demand_balance_moz": -182.0,
+    "consecutive_deficit_years": 5,
+    "total_supply_moz": 1015.0,
+    "mine_supply_moz": 830.0,
+    "recycling_supply_moz": 185.0,
+    "total_demand_moz": 1197.0,
+    "industrial_demand_moz": 702.0,
+    "industrial_demand_share_pct": 58.65,
+    "pv_solar_demand_moz": 232.0,
+    "pv_solar_share_of_demand_pct": 19.38,
+    "byproduct_mine_supply_share_pct": 72.0,
+    "primary_silver_aisc_median_usd_oz": 19.8,
+    "primary_silver_aisc_p90_usd_oz": 25.4,
+    "balance_vintage_as_of": "2026-Annual",
+    "balance_source": "The Silver Institute / Metals Focus (World Silver Survey)",
+    "aisc_source": "Metals Focus Primary Silver Mine Cost Service (Note: ~72% of global silver is byproduct of Cu/Pb/Zn/Au mining; primary-mine AISC is a softer structural floor than Gold AISC.)"
+  }
+}

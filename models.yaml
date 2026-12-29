@@ -1,0 +1,27 @@
+# Model routing for agy-metals (Google Antigravity)
+lead_analyst:
+  model: pro
+  role: Chief Precious Metals (Gold & Silver) Macro & Structural Research Analyst & Editor-in-Chief
+
+subagents:
+  metals-extractor:
+    model: flash
+    role: Zero-Cost Macro/COT/Physical Data Extractor & Deterministic Tailwind Engine Runner
+  metals-macro:
+    model: pro
+    role: WGC GRAM, Chinese 3-Pillar Macro & Post-2022 Dual-Regime Pricing Specialist
+  metals-micro:
+    model: flash
+    role: Physical Microstructure, CFTC COT ΔLong/ΔShort, COMEX/GLD/SLV/SGE & AISC Specialist
+  metals-bull:
+    model: flash
+    role: Adversarial Bull-Case Researcher (Macro & Structural Tailwind Advocate — Zero Price Targets)
+  metals-bear:
+    model: flash
+    role: Adversarial Bear-Case Researcher (COT Crowding, Real-Rate/DXY Headwinds & Industrial Risk Critic)
+  metals-risk-manager:
+    model: flash
+    role: Independent Risk Manager, Bull/Bear Debate Adjudicator & Hard-Warning Enforcer
+  metals-auditor:
+    model: flash
+    role: Strictly Read-Only Independent Auditor (paired with check_metals_numbers.py)
