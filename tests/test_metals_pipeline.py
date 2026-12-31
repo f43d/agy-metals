@@ -360,5 +360,432 @@ chips: XAG｜工業赤字｜COT 3Y {rank3}%｜GSR {gsr}
         self.assertEqual(sync_proc.returncode, 0, msg=sync_proc.stdout + sync_proc.stderr)
 
 
+class _FakeResponse:
+    def __init__(
+        self,
+        body: bytes | str,
+        status_code: int = 200,
+        headers: dict | None = None,
+        url: str = "https://example.test/data",
+    ) -> None:
+        self.content = body.encode("utf-8") if isinstance(body, str) else body
+        self.text = body if isinstance(body, str) else body.decode("utf-8", errors="replace")
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.url = url
+
+    def json(self):
+        return json.loads(self.content.decode("utf-8"))
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
+class _FakeIndexDate:
+    def __init__(self, iso_date: str) -> None:
+        self._d = iso_date
+
+    def strftime(self, fmt: str) -> str:
+        return self._d
+
+
+class _FakeDataFrame:
+    def __init__(self, columns: list[str], rows: list[tuple[str, dict]]) -> None:
+        self.columns = columns
+        self._rows = rows
+        self.empty = len(rows) == 0
+
+    def iterrows(self):
+        for d_str, row_dict in self._rows:
+            yield _FakeIndexDate(d_str), row_dict
+
+
+def _make_fake_requests_module(get_fn):
+    import types
+
+    mod = types.ModuleType("requests")
+    exc_mod = types.ModuleType("requests.exceptions")
+
+    class _Timeout(Exception):
+        pass
+
+    class _ConnectionError(Exception):
+        pass
+
+    exc_mod.Timeout = _Timeout
+    exc_mod.ConnectionError = _ConnectionError
+    mod.exceptions = exc_mod
+    mod.get = get_fn
+    return mod
+
+
+def _make_fake_yfinance_module(df_factory):
+    import types
+
+    mod = types.ModuleType("yfinance")
+
+    class _Ticker:
+        def __init__(self, ticker: str) -> None:
+            self._ticker = ticker
+
+        def history(self, period: str = "5y", interval: str = "1d", auto_adjust: bool = False):
+            return df_factory(self._ticker)
+
+    mod.Ticker = _Ticker
+    return mod
+
+
+class TestPhase1MetalsDrills(unittest.TestCase):
+    """Phase 1 operational data-integrity drills (Drills A, B, C, D) — 100% offline."""
+
+    def setUp(self) -> None:
+        import data_guard as dg_mod
+        import fetch_metals_macro as macro_fetch_mod
+        import fetch_metals_physical as phys_fetch_mod
+
+        self.dg = dg_mod
+        self.macro_mod = macro_fetch_mod
+        self.phys_mod = phys_fetch_mod
+        self.cot_mod = cot_fetch_mod
+        self.macro_fixture = _load_fixture("sample_macro.json")
+        self.cot_xau_fixture = _load_fixture("sample_cot_xau.json")
+        self.phys_xau_fixture = _load_fixture("sample_physical_xau.json")
+
+    def test_drill_a_stale_macro_and_cot_block_pipeline(self) -> None:
+        """Drill A: Stale HTTP 200 macro/COT feed -> exits 2, blocks verify_metals_metrics.py with exit 2."""
+        from unittest import mock
+
+        stale_date = "2026-12-10"
+        now_utc_arg = "2026-12-24T23:00:00Z"  # COMEX cutoff 22:00 UTC passed -> expected_as_of = 2026-12-24
+
+        def fake_get(url, params=None, headers=None, timeout=20):
+            if "fredgraph.csv" in url:
+                csv_body = f"DATE,VALUE\n2026-12-09,2.10\n{stale_date},2.15\n"
+                return _FakeResponse(csv_body, status_code=200, headers={"Content-Type": "text/csv"}, url=url)
+            if "api.gold-api.com" in url:
+                body = json.dumps({"price": 2850.0, "updatedAt": f"{stale_date}T20:00:00Z"})
+                return _FakeResponse(body, status_code=200, headers={"Content-Type": "application/json"}, url=url)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        fake_req = _make_fake_requests_module(fake_get)
+        fake_yf = _make_fake_yfinance_module(
+            lambda _t: _FakeDataFrame(["Close"], [(stale_date, {"Close": 2850.0})])
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            raw_dir = Path(tmp) / "raw"
+            macro_out = ws / "raw_macro.json"
+            with mock.patch.dict(sys.modules, {"requests": fake_req, "yfinance": fake_yf}):
+                rc = self.macro_mod.main([
+                    "--out", str(macro_out),
+                    "--raw-dir", str(raw_dir),
+                    "--now-utc", now_utc_arg,
+                ])
+            self.assertEqual(rc, 2)
+            manifest_path = ws / "manifest.json"
+            self.assertTrue(manifest_path.exists())
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["freshness"]["status"], "stale")
+            self.assertFalse(manifest["freshness"]["passed"])
+
+            # Downstream verify_metals_metrics.py auto-checks sibling manifest.json and blocks with exit 2
+            cot_path = ws / "raw_cot.json"
+            phys_path = ws / "raw_physical.json"
+            ver_out = ws / "verified_metrics.json"
+            cot_path.write_text(json.dumps(self.cot_xau_fixture), encoding="utf-8")
+            phys_path.write_text(json.dumps(self.phys_xau_fixture), encoding="utf-8")
+
+            rc_verify = verify_mod.main([
+                "--asset", "XAU",
+                "--macro", str(macro_out),
+                "--cot", str(cot_path),
+                "--physical", str(phys_path),
+                "--output", str(ver_out),
+            ])
+            self.assertEqual(rc_verify, 2)
+            self.assertFalse(ver_out.exists())
+
+            # With --allow-degraded, verify_metals_metrics.py proceeds
+            macro_out.write_text(json.dumps(self.macro_fixture), encoding="utf-8")
+            rc_degraded = verify_mod.main([
+                "--asset", "XAU",
+                "--macro", str(macro_out),
+                "--cot", str(cot_path),
+                "--physical", str(phys_path),
+                "--output", str(ver_out),
+                "--allow-degraded",
+            ])
+            self.assertEqual(rc_degraded, 0)
+            self.assertTrue(ver_out.exists())
+
+            # Stale HTTP 200 CFTC COT (>1 release cycle behind) -> exits 2
+            cot_ws = Path(tmp) / "cot_ws"
+            cot_stale_out = cot_ws / "raw_cot.json"
+            stale_cftc_rows = [
+                {
+                    "report_date_as_yyyy_mm_dd": "2026-12-01",
+                    "cftc_contract_market_code": "088691",
+                    "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+                    "open_interest_all": "520000",
+                    "m_money_positions_long_all": "210000",
+                    "m_money_positions_short_all": "54000",
+                }
+            ]
+            fake_cftc_req = _make_fake_requests_module(
+                lambda url, params=None, headers=None, timeout=25: _FakeResponse(
+                    json.dumps(stale_cftc_rows),
+                    status_code=200,
+                    headers={"Content-Type": "application/json"},
+                    url=url,
+                )
+            )
+            with mock.patch.dict(sys.modules, {"requests": fake_cftc_req}):
+                rc_cot_stale = self.cot_mod.main([
+                    "--asset", "XAU",
+                    "--out", str(cot_stale_out),
+                    "--raw-dir", str(raw_dir),
+                    "--now-utc", now_utc_arg,
+                ])
+            self.assertEqual(rc_cot_stale, 2)
+            cot_manifest = json.loads((cot_ws / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(cot_manifest["freshness"]["status"], "stale")
+            self.assertTrue(cot_manifest["input_artifacts"])
+            self.assertEqual(len(cot_manifest["input_artifacts"][0]["sha256"]), 64)
+
+    def test_drill_b_renamed_close_column_and_unit_contract_mismatch(self) -> None:
+        """Drill B: Renamed Close column & unit-contract mismatch (cny_per_kg vs cny_per_g, wrong COMEX unit) -> exit 2."""
+        from unittest import mock
+
+        fresh_date = "2026-12-24"
+        now_utc_arg = "2026-12-24T23:00:00Z"
+
+        def fake_get(url, params=None, headers=None, timeout=20):
+            if "fredgraph.csv" in url:
+                return _FakeResponse(
+                    f"DATE,VALUE\n{fresh_date},2.15\n",
+                    status_code=200,
+                    headers={"Content-Type": "text/csv"},
+                    url=url,
+                )
+            if "api.gold-api.com" in url:
+                return _FakeResponse(
+                    json.dumps({"price": 2850.0, "updatedAt": f"{fresh_date}T21:00:00Z"}),
+                    status_code=200,
+                    headers={"Content-Type": "application/json"},
+                    url=url,
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        # yfinance returns renamed column "Close_Price" / "Adj Close" instead of "Close"
+        fake_req = _make_fake_requests_module(fake_get)
+        fake_yf = _make_fake_yfinance_module(
+            lambda _t: _FakeDataFrame(["Adj Close", "Close_Price"], [(fresh_date, {"Adj Close": 2850.0, "Close_Price": 2850.0})])
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            raw_dir = Path(tmp) / "raw"
+            macro_out = ws / "raw_macro.json"
+            with mock.patch.dict(sys.modules, {"requests": fake_req, "yfinance": fake_yf}):
+                rc = self.macro_mod.main([
+                    "--out", str(macro_out),
+                    "--raw-dir", str(raw_dir),
+                    "--now-utc", now_utc_arg,
+                ])
+            self.assertEqual(rc, 2)
+            payload = json.loads(macro_out.read_text(encoding="utf-8"))
+            self.assertIn("schema_drift:missing_Close", payload["market"]["gold_futures"]["invalid_reason"])
+
+            # Unit-contract mismatch in fetch_metals_physical validator
+            bad_comex = copy.deepcopy(self.phys_xau_fixture["comex_inventory"])
+            bad_comex["unit"] = "kilograms"
+            bad_sge = copy.deepcopy(self.phys_xau_fixture["sge"])
+            bad_sge["unit"] = "cny_per_kg"  # XAU must be cny_per_g
+            errs = self.phys_mod.validate_physical_unit_contract(
+                bad_comex, bad_sge, self.phys_xau_fixture["etf_holdings"], "XAU"
+            )
+            self.assertTrue(any("comex_unit_mismatch" in e for e in errs))
+            self.assertTrue(any("sge_unit_mismatch" in e for e in errs))
+
+            # verify_metals_metrics.py blocks with exit 2 on wrong COMEX unit
+            bad_phys_path = Path(tmp) / "bad_phys.json"
+            macro_path = Path(tmp) / "macro.json"
+            cot_path = Path(tmp) / "cot.json"
+            ver_out = Path(tmp) / "verified.json"
+            bad_phys = copy.deepcopy(self.phys_xau_fixture)
+            bad_phys["comex_inventory"]["unit"] = "metric_tonnes"
+            bad_phys_path.write_text(json.dumps(bad_phys), encoding="utf-8")
+            macro_path.write_text(json.dumps(self.macro_fixture), encoding="utf-8")
+            cot_path.write_text(json.dumps(self.cot_xau_fixture), encoding="utf-8")
+
+            rc_unit = verify_mod.main([
+                "--asset", "XAU",
+                "--macro", str(macro_path),
+                "--cot", str(cot_path),
+                "--physical", str(bad_phys_path),
+                "--output", str(ver_out),
+            ])
+            self.assertEqual(rc_unit, 2)
+            self.assertFalse(ver_out.exists())
+
+    def test_drill_c_html_502_on_cme_xls_and_empty_json_zero_retries(self) -> None:
+        """Drill C: HTML 502 on CME .xls or empty [] on CFTC/FRED -> exits 2 with 0 retries."""
+        import types
+        from unittest import mock
+
+        # 1) HTML 502 on CME .xls -> 0 retries, exits 2
+        cme_calls = {"count": 0}
+        html_502 = b"<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body>502</body></html>"
+
+        def fake_cme_get(url, **kwargs):
+            cme_calls["count"] += 1
+            return _FakeResponse(html_502, status_code=502, headers={"Content-Type": "text/html"}, url=url)
+
+        fake_cffi = types.ModuleType("curl_cffi")
+        fake_cffi_req = types.ModuleType("curl_cffi.requests")
+        fake_cffi_req.get = fake_cme_get
+        fake_cffi.requests = fake_cffi_req
+
+        fake_req_for_phys = _make_fake_requests_module(
+            lambda url, **kwargs: _FakeResponse("[]", status_code=200, headers={"Content-Type": "application/json"}, url=url)
+        )
+        fake_ak = types.ModuleType("akshare")
+        fake_ak.spot_hist_sge = lambda symbol="Au99.99": _FakeDataFrame(["date", "close"], [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            phys_ws = Path(tmp) / "phys_ws"
+            raw_dir = Path(tmp) / "raw"
+            phys_out = phys_ws / "raw_physical.json"
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "curl_cffi": fake_cffi,
+                    "curl_cffi.requests": fake_cffi_req,
+                    "requests": fake_req_for_phys,
+                    "akshare": fake_ak,
+                },
+            ):
+                rc_phys = self.phys_mod.main([
+                    "--asset", "XAU",
+                    "--out", str(phys_out),
+                    "--raw-dir", str(raw_dir),
+                    "--now-utc", "2026-12-24T23:00:00Z",
+                ])
+            self.assertEqual(rc_phys, 2)
+            self.assertEqual(cme_calls["count"], 1, "HTML 502 on CME .xls must fail fast with 0 retries")
+
+            # 2) Empty [] on CFTC Socrata -> 0 retries, exits 2
+            cftc_calls = {"count": 0}
+
+            def fake_cftc_empty(url, params=None, headers=None, timeout=25):
+                cftc_calls["count"] += 1
+                return _FakeResponse("[]", status_code=200, headers={"Content-Type": "application/json"}, url=url)
+
+            cot_ws = Path(tmp) / "cot_ws"
+            cot_out = cot_ws / "raw_cot.json"
+            with mock.patch.dict(sys.modules, {"requests": _make_fake_requests_module(fake_cftc_empty)}):
+                rc_cot = self.cot_mod.main([
+                    "--asset", "XAU",
+                    "--out", str(cot_out),
+                    "--raw-dir", str(raw_dir),
+                    "--now-utc", "2026-12-24T23:00:00Z",
+                ])
+            self.assertEqual(rc_cot, 2)
+            self.assertEqual(cftc_calls["count"], 1, "Empty [] on CFTC must fail fast with 0 retries")
+
+            # 3) Empty [] on FRED -> 0 retries, non_retryable
+            fred_calls = {"count": 0}
+
+            def fake_fred_empty(url, params=None, headers=None, timeout=20):
+                fred_calls["count"] += 1
+                return _FakeResponse("[]", status_code=200, headers={"Content-Type": "application/json"}, url=url)
+
+            with mock.patch.dict(sys.modules, {"requests": _make_fake_requests_module(fake_fred_empty)}):
+                fred_res = self.macro_mod.fetch_fred_series("DFII10")
+            self.assertFalse(fred_res["is_valid"])
+            self.assertIn("non_retryable", str(fred_res["invalid_reason"]))
+            self.assertEqual(fred_calls["count"], 1, "Empty [] on FRED must fail fast with 0 retries")
+
+    def test_drill_d_concurrent_snapshot_lock_dedup_and_venue_cutoffs(self) -> None:
+        """Drill D: Concurrent snapshot reuse under lock + dedup ledger + venue UTC cutoff checks."""
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_dir = Path(tmp) / "raw"
+            lock_path = raw_dir / ".metals.lock"
+            results: list[dict] = []
+            payload_bytes = b'{"series":"DFII10","value":2.15}'
+            secret_url = "https://api.stlouisfed.org/fred/series/observations?series_id=DFII10&api_key=SUPERSECRET999"
+
+            def worker() -> None:
+                with self.dg.acquire_snapshot_lock(lock_path, timeout_sec=10.0):
+                    meta = self.dg.save_immutable_snapshot(
+                        raw_dir=raw_dir,
+                        as_of="2026-12-24",
+                        source_name="fred_DFII10",
+                        raw_bytes=payload_bytes,
+                        http_status=200,
+                        url=secret_url,
+                        headers={"Authorization": "Bearer TOPSECRET", "Content-Type": "application/json"},
+                    )
+                    results.append(meta)
+
+            threads = [threading.Thread(target=worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            self.assertEqual(len(results), 4)
+            shas = {r["sha256"] for r in results}
+            self.assertEqual(len(shas), 1)
+            reused_flags = [r["reused"] for r in results]
+            self.assertEqual(reused_flags.count(False), 1)
+            self.assertEqual(reused_flags.count(True), 3)
+            # Secrets must be redacted in *.meta.json
+            meta_text = (raw_dir / "2026-12-24" / "fred_DFII10.meta.json").read_text(encoding="utf-8")
+            self.assertNotIn("SUPERSECRET999", meta_text)
+            self.assertNotIn("TOPSECRET", meta_text)
+            self.assertIn("REDACTED", meta_text)
+
+            # Dedup ledger
+            ledger = Path(tmp) / "dedup_ledger.json"
+            self.assertTrue(self.dg.check_and_record_dedup(ledger, "telegram", "metals_daily", "2026-12-24", "report"))
+            self.assertFalse(self.dg.check_and_record_dedup(ledger, "telegram", "metals_daily", "2026-12-24", "report"))
+
+        # Venue UTC cutoff checks & config files
+        venues_cfg = json.loads((SCRIPTS_DIR / "calendars" / "metals_venues.json").read_text(encoding="utf-8"))
+        self.assertEqual(venues_cfg["venues"]["COMEX"]["cutoff_utc"], "22:00")
+        self.assertEqual(venues_cfg["venues"]["LBMA"]["cutoff_utc"], "15:30")
+        self.assertEqual(venues_cfg["venues"]["SGE"]["day_session_cutoff_utc"], "07:30")
+        self.assertEqual(venues_cfg["venues"]["SGE"]["night_session_cutoff_utc"], "18:30")
+        self.assertEqual(venues_cfg["venues"]["CFTC"]["cutoff_et"], "15:30")
+
+        contract_cfg = json.loads((SCRIPTS_DIR / "schema_contract.json").read_text(encoding="utf-8"))
+        self.assertEqual(contract_cfg["comex_inventory"]["unit"], "troy_oz")
+        self.assertEqual(contract_cfg["sge"]["XAU"]["unit"], "cny_per_g")
+        self.assertEqual(contract_cfg["sge"]["XAG"]["unit"], "cny_per_kg")
+
+        # COMEX cutoff 22:00 UTC: before cutoff -> previous trading day; after cutoff -> same day
+        exp_before, _ = self.dg.compute_expected_as_of(dt.datetime(2026, 12, 24, 21, 59, tzinfo=dt.timezone.utc), venue="COMEX")
+        exp_after, _ = self.dg.compute_expected_as_of(dt.datetime(2026, 12, 24, 22, 0, tzinfo=dt.timezone.utc), venue="COMEX")
+        self.assertEqual(exp_before, "2026-12-23")
+        self.assertEqual(exp_after, "2026-12-24")
+
+        # LBMA cutoff 15:30 UTC
+        lbma_before, _ = self.dg.compute_expected_as_of(dt.datetime(2026, 12, 24, 15, 29, tzinfo=dt.timezone.utc), venue="LBMA")
+        lbma_after, _ = self.dg.compute_expected_as_of(dt.datetime(2026, 12, 24, 15, 30, tzinfo=dt.timezone.utc), venue="LBMA")
+        self.assertEqual(lbma_before, "2026-12-23")
+        self.assertEqual(lbma_after, "2026-12-24")
+
+        # SGE day cutoff 07:30 UTC
+        sge_before, _ = self.dg.compute_expected_as_of(dt.datetime(2026, 12, 24, 7, 29, tzinfo=dt.timezone.utc), venue="SGE")
+        sge_after, _ = self.dg.compute_expected_as_of(dt.datetime(2026, 12, 24, 7, 30, tzinfo=dt.timezone.utc), venue="SGE")
+        self.assertEqual(sge_before, "2026-12-23")
+        self.assertEqual(sge_after, "2026-12-24")
+
+
 if __name__ == "__main__":
     unittest.main()

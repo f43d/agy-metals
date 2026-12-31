@@ -38,6 +38,13 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import data_guard  # noqa: E402
+
+SCHEMA_CONTRACT_PATH = SCRIPT_DIR / "schema_contract.json"
 CALCULATION_VERSION = "1.0.0"
 TROY_OZ_PER_KG = 32.150746568628
 GRAMS_PER_TROY_OZ = 31.1034768
@@ -1201,7 +1208,48 @@ def _load_json(path: Optional[str]) -> Dict[str, Any]:
     return json.loads(p.read_text(encoding="utf-8"))
 
 
-def main() -> int:
+def _load_schema_contract() -> Dict[str, Any]:
+    if SCHEMA_CONTRACT_PATH.exists():
+        try:
+            return json.loads(SCHEMA_CONTRACT_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def validate_physical_contracts(physical: Dict[str, Any], asset: str) -> List[str]:
+    """Validate COMEX unit == 'troy_oz' and SGE unit contract when valid."""
+    cfg = _load_schema_contract()
+    errors: List[str] = []
+
+    comex_cfg = cfg.get("comex_inventory") or {"unit": "troy_oz", "require_reconciled": True}
+    expected_comex_unit = comex_cfg.get("unit", "troy_oz")
+    comex = physical.get("comex_inventory") or {}
+    if comex.get("is_valid"):
+        actual_unit = comex.get("unit")
+        if actual_unit != expected_comex_unit:
+            errors.append(
+                f"comex_unit_mismatch:{asset}:actual={actual_unit!r},expected={expected_comex_unit!r}"
+            )
+        if comex_cfg.get("require_reconciled", True) and comex.get("reconciled") is False:
+            errors.append(f"comex_inventory_not_reconciled:{asset}")
+
+    sge_cfg = (cfg.get("sge") or {}).get(asset) or {
+        "unit": "cny_per_g" if asset == "XAU" else "cny_per_kg",
+    }
+    expected_sge_unit = sge_cfg.get("unit")
+    sge = physical.get("sge") or {}
+    if sge.get("is_valid") and expected_sge_unit:
+        actual_sge_unit = sge.get("unit")
+        if actual_sge_unit != expected_sge_unit:
+            errors.append(
+                f"sge_unit_mismatch:{asset}:actual={actual_sge_unit!r},expected={expected_sge_unit!r}"
+            )
+
+    return errors
+
+
+def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Pure-stdlib 100-Point Precious Metals Tailwind Engine (Option C)")
     parser.add_argument("--asset", required=True, choices=["XAU", "XAG", "XAU_vs_XAG"], help="Target asset or comparison mode")
     parser.add_argument("--macro", required=True, help="Path to raw_macro.json")
@@ -1210,15 +1258,55 @@ def main() -> int:
     parser.add_argument("--cot-silver", default=None, help="Path to Silver raw_cot.json (required for XAU_vs_XAG)")
     parser.add_argument("--physical-silver", default=None, help="Path to Silver raw_physical.json (required for XAU_vs_XAG)")
     parser.add_argument("--output", required=True, help="Output path for verified_metrics.json")
-    args = parser.parse_args()
+    parser.add_argument("--manifest", default=None, help="Optional upstream manifest.json path (auto-checks sibling next to --macro if present)")
+    parser.add_argument("--allow-degraded", action="store_true", help="Proceed even if upstream manifest is stale or unit contract fails")
+    args = parser.parse_args(argv)
+
+    # Phase 1 upstream manifest freshness gate
+    manifest_to_check: Optional[Path] = None
+    if args.manifest:
+        manifest_to_check = Path(args.manifest)
+    else:
+        sibling = Path(args.macro).resolve().parent / "manifest.json"
+        if sibling.exists():
+            manifest_to_check = sibling
+
+    if manifest_to_check is not None:
+        ok, manifest_info = data_guard.verify_upstream_manifest(
+            manifest_to_check,
+            allow_degraded=args.allow_degraded,
+        )
+        if not ok:
+            freshness = manifest_info.get("freshness") or {}
+            reason = manifest_info.get("error") or freshness.get("reasons") or freshness.get("status")
+            print(
+                f"[BLOCKED] Upstream manifest gate failed ({manifest_to_check}): {reason}",
+                file=sys.stderr,
+            )
+            return data_guard.EXIT_DATA_GATE_BLOCKED
 
     macro = _load_json(args.macro)
     cot = _load_json(args.cot)
     physical = _load_json(args.physical)
 
+    # Phase 1 physical unit & currency contract gate
+    contract_errors: List[str] = []
     if args.asset == "XAU_vs_XAG":
         cot_ag = _load_json(args.cot_silver)
         phys_ag = _load_json(args.physical_silver)
+        contract_errors.extend(validate_physical_contracts(physical, "XAU"))
+        contract_errors.extend(validate_physical_contracts(phys_ag, "XAG"))
+    else:
+        contract_errors.extend(validate_physical_contracts(physical, args.asset))
+
+    if contract_errors and not args.allow_degraded:
+        print(
+            f"[BLOCKED] Physical unit/currency contract violation: {'; '.join(contract_errors)}",
+            file=sys.stderr,
+        )
+        return data_guard.EXIT_DATA_GATE_BLOCKED
+
+    if args.asset == "XAU_vs_XAG":
         result = score_gold_vs_silver(macro, cot, cot_ag, physical, phys_ag)
     else:
         result = score_single_asset(args.asset, macro, cot, physical)

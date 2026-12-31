@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Venue-aware UTC and local cutoff schedules for precious metals data freshness gating.",
+  "venues": {
+    "COMEX": {
+      "name": "CME COMEX Precious Metals Futures & Warehouse Stocks",
+      "timezone": "UTC",
+      "cutoff_utc": "22:00",
+      "early_close_buffer_minutes": 0,
+      "trading_days": ["Mon", "Tue", "Wed", "Thu", "Fri"],
+      "notes": "COMEX settlement and warehouse stock updates finalize by 22:00 UTC."
+    },
+    "LBMA": {
+      "name": "London Bullion Market Association PM Fix",
+      "timezone": "UTC",
+      "cutoff_utc": "15:30",
+      "early_close_buffer_minutes": 0,
+      "trading_days": ["Mon", "Tue", "Wed", "Thu", "Fri"],
+      "notes": "LBMA Gold/Silver PM benchmark settlement cutoff at 15:30 UTC."
+    },
+    "SGE": {
+      "name": "Shanghai Gold Exchange (Au99.99 & Ag(T+D))",
+      "timezone": "UTC",
+      "cutoff_utc": "07:30",
+      "day_session_cutoff_utc": "07:30",
+      "night_session_cutoff_utc": "18:30",
+      "local_timezone": "Asia/Shanghai",
+      "early_close_buffer_minutes": 0,
+      "trading_days": ["Mon", "Tue", "Wed", "Thu", "Fri"],
+      "notes": "SGE day session closes 15:30 CST (07:30 UTC); night session closes 02:30 CST (18:30 UTC)."
+    },
+    "CFTC": {
+      "name": "CFTC Disaggregated Commitments of Traders (COT)",
+      "timezone": "America/New_York",
+      "release_day": "Friday",
+      "cutoff_local": "15:30",
+      "cutoff_et": "15:30",
+      "holiday_shift_rule": "next_us_business_day",
+      "max_stale_release_cycles": 1,
+      "notes": "Tuesday positions published Friday 15:30 ET; shifted to next US business day on federal holidays."
+    }
+  }
+}
