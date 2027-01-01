@@ -1,0 +1,490 @@
+# Apache Ossie (v0.3.0.dev0) Certified Metric Registry for f43d/agy-metals
+# CPU-only, pure-stdlib verifiable contract certifying top 15 commodity formulas.
+# Proprietary scoring curves & rating thresholds remain exclusively in verify_metals_metrics.py.
+
+version: "0.3.0.dev0"
+name: "agy_metals_certified_metrics"
+description: "Certified precious metals (XAU / XAG) macro, PIT CFTC COT, physical microstructure, and dual-regime formula registry for agy-metals."
+
+ai_context:
+  instructions: "Use only these certified definitions for commodity ratios, SGE VAT-adjusted spreads, COMEX coverage, PIT CFTC COT decomposition, and Dual-Regime pillar weights. Never predict target prices or substitute 0 for missing inputs."
+  synonyms:
+    - "precious metals semantic layer"
+    - "gold silver certified metrics"
+    - "agy-metals metric registry"
+
+datasets:
+  - name: "spot_and_macro"
+    source: "workspace.<ASSET>.raw_macro"
+    description: "Spot XAU/XAG quotes, COMEX futures (GC=F, SI=F), USD/CNY FX, DXY, and FRED 10Y TIPS (DFII10)."
+    fields:
+      - name: "xau_spot_usd_oz"
+        description: "Gold spot or front-month futures price in USD per troy ounce."
+      - name: "xag_spot_usd_oz"
+        description: "Silver spot or front-month futures price in USD per troy ounce."
+      - name: "comex_usd_oz"
+        description: "Same-day COMEX futures close in USD per troy ounce."
+      - name: "usdcny"
+        description: "Same-day USD/CNY exchange rate."
+      - name: "tips_10y_pct"
+        description: "FRED DFII10 10-Year TIPS real yield (%)."
+      - name: "dxy_close"
+        description: "US Dollar Index (DXY) close."
+
+  - name: "cftc_cot_disaggregated"
+    source: "workspace.<ASSET>.raw_cot"
+    description: "Strict PIT CFTC Disaggregated Commitments of Traders (Tuesday report_date < Friday 15:30 ET published_at)."
+    fields:
+      - name: "mm_long"
+        description: "Managed Money Long contracts."
+      - name: "mm_short"
+        description: "Managed Money Short contracts."
+      - name: "open_interest"
+        description: "Total futures open interest in contracts."
+      - name: "report_date"
+        description: "CFTC Tuesday snapshot date (YYYY-MM-DD)."
+      - name: "published_at"
+        description: "CFTC Friday 15:30 ET release timestamp (ISO-8601)."
+
+  - name: "physical_microstructure"
+    source: "workspace.<ASSET>.raw_physical"
+    description: "CME COMEX Registered/Eligible vault stocks, Shanghai Gold Exchange (SGE) Au99.99 / Ag(T+D) prices, and AISC cost floors."
+    fields:
+      - name: "sge_cny"
+        description: "SGE Au99.99 (CNY/gram) or Ag(T+D) (CNY/kg) daily close."
+      - name: "vat_rate"
+        description: "China VAT rate applied to SGE contract (0.00 for XAU Au99.99, 0.13 for XAG Ag(T+D))."
+      - name: "registered_oz"
+        description: "COMEX Registered warehouse inventory in troy ounces."
+      - name: "eligible_oz"
+        description: "COMEX Eligible warehouse inventory in troy ounces."
+      - name: "total_oz"
+        description: "COMEX Total warehouse inventory (Registered + Eligible) in troy ounces."
+      - name: "aisc_p90_usd_oz"
+        description: "Global 90th-percentile All-In Sustaining Cost (USD/troy oz)."
+
+  - name: "dual_regime_model"
+    source: "workspace.<ASSET>.verified_metrics"
+    description: "Option C Dual-Regime 5-pillar allocation weights and crowding governance contracts."
+    fields:
+      - name: "asset"
+        description: "Target metal ticker (XAU or XAG)."
+      - name: "base_weight"
+        description: "Certified base pillar weight summing to 1.00 across 5 pillars."
+
+metrics:
+  - name: "gold_silver_ratio"
+    label: "Gold/Silver Ratio (GSR)"
+    description: "Spot Gold USD/oz divided by Spot Silver USD/oz (or latest aligned COMEX close ratio)."
+    expression:
+      dialects:
+        - dialect: "ANSI_SQL"
+          expression: "spot_and_macro.xau_spot_usd_oz / NULLIF(spot_and_macro.xag_spot_usd_oz, 0)"
+        - dialect: "PYTHON_STDLIB"
+          expression: "xau_spot / xag_spot"
+    ai_context:
+      instructions: "Always pair XAU and XAG prices from the same snapshot; return null if XAG <= 0."
+      synonyms:
+        - "GSR"
+        - "金銀比"
+    custom_extensions:
+      - vendor_name: "AGY_CERTIFIED"
+        data:
+          tier: "certified"
+          owner: "agy-metals"
+          assets: ["XAU", "XAG"]
+          unit: "ratio"
+          output_json_path: "cross_asset_and_aisc.gsr.current.value"
+          tolerance: 0.01
+          null_policy: "strict_null_never_zero"
+          proprietary_boundary: "certified_public_formula"
+
+  - name: "sge_au9999_spread_usd_ex_vat"
+    label: "SGE Au99.99 vs COMEX Same-Day Spread (0% VAT)"
+    description: "Shanghai Gold Exchange Au99.99 (CNY/g, 0% VAT) converted to USD/troy oz using same-day USD/CNY minus same-day COMEX Gold close."
+    expression:
+      dialects:
+        - dialect: "ANSI_SQL"
+          expression: "(physical_microstructure.sge_cny * 31.1034768 / NULLIF(spot_and_macro.usdcny, 0)) - spot_and_macro.comex_usd_oz"
+        - dialect: "PYTHON_STDLIB"
+          expression: "(sge_cny * 31.1034768 / usdcny) / (1.0 + 0.0) - comex_usd_oz"
+    ai_context:
+      instructions: "Requires exact same-day pairing of SGE Au99.99, COMEX GC=F, and USD/CNY. VAT rate is 0% for investment gold on SGE."
+      synonyms:
+        - "上海金溢價"
+        - "SGE gold premium"
+    custom_extensions:
+      - vendor_name: "AGY_CERTIFIED"
+        data:
+          tier: "certified"
+          owner: "agy-metals"
+          assets: ["XAU"]
+          unit: "USD/oz"
+          output_json_path: "physical.sge_spread.latest.spread_usd_ex_vat.value"
+          tolerance: 0.01
+          null_policy: "strict_null_never_zero"
+          grams_per_troy_oz: 31.1034768
+          vat_rate: 0.0
+          pairing_rule: "exact_same_day_sge_comex_usdcny"
+          proprietary_boundary: "certified_public_formula"
+
+  - name: "sge_ag_td_spread_usd_raw"
+    label: "SGE Ag(T+D) vs COMEX Raw Spread (Pre-VAT)"
+    description: "Shanghai Silver Ag(T+D) (CNY/kg, tax-inclusive quote) converted to USD/troy oz via same-day USD/CNY minus COMEX Silver close."
+    expression:
+      dialects:
+        - dialect: "ANSI_SQL"
+          expression: "(physical_microstructure.sge_cny / NULLIF(spot_and_macro.usdcny, 0) / 32.150746568628) - spot_and_macro.comex_usd_oz"
+        - dialect: "PYTHON_STDLIB"
+          expression: "(sge_cny / usdcny / 32.150746568628) - comex_usd_oz"
+    ai_context:
+      instructions: "Raw spread includes China 13% VAT embedded in domestic silver quotes; always report alongside ex-VAT spread."
+      synonyms:
+        - "上海白銀含稅溢價"
+        - "SGE silver raw spread"
+    custom_extensions:
+      - vendor_name: "AGY_CERTIFIED"
+        data:
+          tier: "certified"
+          owner: "agy-metals"
+          assets: ["XAG"]
+          unit: "USD/oz"
+          output_json_path: "physical.sge_spread.latest.spread_usd_raw.value"
+          tolerance: 0.01
+          null_policy: "strict_null_never_zero"
+          troy_oz_per_kg: 32.150746568628
+          pairing_rule: "exact_same_day_sge_comex_usdcny"
+          proprietary_boundary: "certified_public_formula"
+
+  - name: "sge_ag_td_spread_usd_ex_vat"
+    label: "SGE Ag(T+D) vs COMEX Ex-VAT Spread (13% China VAT)"
+    description: "Shanghai Silver Ag(T+D) converted to USD/troy oz and stripped of 13% China VAT (/ 1.13) minus same-day COMEX Silver close."
+    expression:
+      dialects:
+        - dialect: "ANSI_SQL"
+          expression: "((physical_microstructure.sge_cny / NULLIF(spot_and_macro.usdcny, 0) / 32.150746568628) / 1.13) - spot_and_macro.comex_usd_oz"
+        - dialect: "PYTHON_STDLIB"
+          expression: "((sge_cny / usdcny / 32.150746568628) / (1.0 + 0.13)) - comex_usd_oz"
+    ai_context:
+      instructions: "China domestic silver carries 13% VAT; divide raw USD/oz SGE price by 1.13 before subtracting COMEX USD/oz."
+      synonyms:
+        - "上海白銀扣稅溢價"
+        - "13% VAT SGE silver spread"
+    custom_extensions:
+      - vendor_name: "AGY_CERTIFIED"
+        data:
+          tier: "certified"
+          owner: "agy-metals"
+          assets: ["XAG"]
+          unit: "USD/oz"
+          output_json_path: "physical.sge_spread.latest.spread_usd_ex_vat.value"
+          tolerance: 0.01
+          null_policy: "strict_null_never_zero"
+          troy_oz_per_kg: 32.150746568628
+          vat_rate: 0.13
+          pairing_rule: "exact_same_day_sge_comex_usdcny"
+          proprietary_boundary: "certified_public_formula"
+
+  - name: "sge_spread_pct_ex_vat"
+    label: "SGE vs COMEX Ex-VAT Spread (%)"
+    description: "Percentage premium or discount of ex-VAT SGE USD/oz price relative to same-day COMEX USD/oz close."
+    expression:
+      dialects:
+        - dialect: "ANSI_SQL"
+          expression: "((sge_usd_oz_ex_vat / NULLIF(spot_and_macro.comex_usd_oz, 0)) - 1.0) * 100.0"
+        - dialect: "PYTHON_STDLIB"
+          expression: "(sge_usd_oz_ex_vat / comex_usd_oz - 1.0) * 100.0"
+    ai_context:
+      instructions: "Positive value indicates Shanghai physical premium over COMEX after VAT adjustment."
+      synonyms:
+        - "SGE ex-VAT premium pct"
+        - "上海實物扣稅溢價率"
+    custom_extensions:
+      - vendor_name: "AGY_CERTIFIED"
+        data:
+          tier: "certified"
+          owner: "agy-metals"
+          assets: ["XAU", "XAG"]
+          unit: "%"
+          output_json_path: "physical.sge_spread.latest.spread_pct_ex_vat.value"
+          tolerance: 0.01
+          null_policy: "strict_null_never_zero"
+          proprietary_boundary: "certified_public_formula"
+
+  - name: "comex_registered_share_pct"
+    label: "COMEX Registered Share of Total Inventory (%)"
+    description: "Percentage of COMEX total warehouse stock (Registered + Eligible) currently warranted as Registered for delivery."
+    expression:
+      dialects:
+        - dialect: "ANSI_SQL"
+          expression: "(physical_microstructure.registered_oz / NULLIF(physical_microstructure.total_oz, 0)) * 100.0"
+        - dialect: "PYTHON_STDLIB"
+          expression: "(registered_oz / total_oz) * 100.0"
+    ai_context:
+      instructions: "Requires reconciled COMEX workbook where total_oz equals registered_oz + eligible_oz."
+      synonyms:
+        - "COMEX 註冊倉單佔比"
+        - "Registered/Total coverage"
+    custom_extensions:
+      - vendor_name: "AGY_CERTIFIED"
+        data:
+          tier: "certified"
+          owner: "agy-metals"
+          assets: ["XAU", "XAG"]
+          unit: "%"
+          output_json_path: "physical.comex.registered_share_pct.value"
+          tolerance: 0.01
+          null_policy: "strict_null_never_zero"
+          proprietary_boundary: "certified_public_formula"
+
+  - name: "comex_paper_to_physical_ratio"
+    label: "COMEX Paper-to-Physical Coverage Ratio"
+    description: "Total futures Open Interest converted to troy ounces divided by COMEX Registered warehouse ounces (100 oz/contract for XAU, 5000 oz/contract for XAG)."
+    expression:
+      dialects:
+        - dialect: "ANSI_SQL"
+          expression: "(cftc_cot_disaggregated.open_interest * contract_size_oz) / NULLIF(physical_microstructure.registered_oz, 0)"
+        - dialect: "PYTHON_STDLIB"
+          expression: "(open_interest * contract_size_oz) / registered_oz"
+    ai_context:
+      instructions: "Uses 100 troy oz per COMEX Gold contract and 5000 troy oz per COMEX Silver contract. Never substitute 0 when registered_oz is missing."
+      synonyms:
+        - "紙實物比"
+        - "COMEX paper-to-registered leverage"
+    custom_extensions:
+      - vendor_name: "AGY_CERTIFIED"
+        data:
+          tier: "certified"
+          owner: "agy-metals"
+          assets: ["XAU", "XAG"]
+          unit: "x"
+          output_json_path: "physical.comex.paper_to_physical_ratio.value"
+          tolerance: 0.01
+          gold_contract_oz: 100.0
+          silver_contract_oz: 5000.0
+          null_policy: "strict_null_never_zero"
+          proprietary_boundary: "certified_public_formula"
+
+  - name: "cot_managed_money_net"
+    label: "CFTC Managed Money Net Position"
+    description: "Disaggregated COT Managed Money Long contracts minus Managed Money Short contracts."
+    expression:
+      dialects:
+        - dialect: "ANSI_SQL"
+          expression: "cftc_cot_disaggregated.mm_long - cftc_cot_disaggregated.mm_short"
+        - dialect: "PYTHON_STDLIB"
+          expression: "mm_long - mm_short"
+    ai_context:
+      instructions: "Strictly PIT: Tuesday report_date must precede Friday 15:30 ET published_at."
+      synonyms:
+        - "管理基金淨多單"
+        - "MM Net"
+    custom_extensions:
+      - vendor_name: "AGY_CERTIFIED"
+        data:
+          tier: "certified"
+          owner: "agy-metals"
+          assets: ["XAU", "XAG"]
+          unit: "contracts"
+          output_json_path: "cot.latest.mm_net.value"
+          tolerance: 0.01
+          null_policy: "strict_null_never_zero"
+          proprietary_boundary: "certified_public_formula"
+
+  - name: "cot_managed_money_delta_long"
+    label: "CFTC Managed Money Weekly Delta Long"
+    description: "Week-over-week change in Managed Money Long contracts."
+    expression:
+      dialects:
+        - dialect: "ANSI_SQL"
+          expression: "cftc_cot_disaggregated.mm_long - LAG(cftc_cot_disaggregated.mm_long) OVER (ORDER BY report_date)"
+        - dialect: "PYTHON_STDLIB"
+          expression: "mm_long_curr - mm_long_prev"
+    ai_context:
+      instructions: "Decomposes weekly Managed Money flow into fresh long buying vs long liquidation."
+      synonyms:
+        - "ΔLong"
+        - "多頭週變動"
+    custom_extensions:
+      - vendor_name: "AGY_CERTIFIED"
+        data:
+          tier: "certified"
+          owner: "agy-metals"
+          assets: ["XAU", "XAG"]
+          unit: "contracts"
+          output_json_path: "cot.latest.d_long.value"
+          tolerance: 0.01
+          null_policy: "strict_null_never_zero"
+          proprietary_boundary: "certified_public_formula"
+
+  - name: "cot_managed_money_delta_short"
+    label: "CFTC Managed Money Weekly Delta Short"
+    description: "Week-over-week change in Managed Money Short contracts."
+    expression:
+      dialects:
+        - dialect: "ANSI_SQL"
+          expression: "cftc_cot_disaggregated.mm_short - LAG(cftc_cot_disaggregated.mm_short) OVER (ORDER BY report_date)"
+        - dialect: "PYTHON_STDLIB"
+          expression: "mm_short_curr - mm_short_prev"
+    ai_context:
+      instructions: "Negative ΔShort indicates short covering; positive ΔShort indicates fresh shorting."
+      synonyms:
+        - "ΔShort"
+        - "空頭週變動"
+    custom_extensions:
+      - vendor_name: "AGY_CERTIFIED"
+        data:
+          tier: "certified"
+          owner: "agy-metals"
+          assets: ["XAU", "XAG"]
+          unit: "contracts"
+          output_json_path: "cot.latest.d_short.value"
+          tolerance: 0.01
+          null_policy: "strict_null_never_zero"
+          proprietary_boundary: "certified_public_formula"
+
+  - name: "cot_managed_money_delta_net_identity"
+    label: "CFTC COT Weekly Delta Net Identity"
+    description: "Exact accounting identity linking weekly ΔNet to ΔLong minus ΔShort."
+    expression:
+      dialects:
+        - dialect: "ANSI_SQL"
+          expression: "cot_managed_money_delta_long - cot_managed_money_delta_short"
+        - dialect: "PYTHON_STDLIB"
+          expression: "d_long - d_short"
+    ai_context:
+      instructions: "Must equal mm_net_curr - mm_net_prev to zero residual."
+      synonyms:
+        - "ΔNet = ΔLong - ΔShort"
+        - "淨倉週變動恆等式"
+    custom_extensions:
+      - vendor_name: "AGY_CERTIFIED"
+        data:
+          tier: "certified"
+          owner: "agy-metals"
+          assets: ["XAU", "XAG"]
+          unit: "contracts"
+          output_json_path: "cot.latest.d_net.value"
+          tolerance: 0.01
+          null_policy: "strict_null_never_zero"
+          proprietary_boundary: "certified_public_formula"
+
+  - name: "cot_net_pct_open_interest"
+    label: "CFTC Managed Money Net % of Open Interest"
+    description: "Managed Money Net position expressed as a percentage of total futures Open Interest."
+    expression:
+      dialects:
+        - dialect: "ANSI_SQL"
+          expression: "(cot_managed_money_net / NULLIF(cftc_cot_disaggregated.open_interest, 0)) * 100.0"
+        - dialect: "PYTHON_STDLIB"
+          expression: "(mm_net / open_interest) * 100.0"
+    ai_context:
+      instructions: "Normalizes speculative positioning across changing total market open interest."
+      synonyms:
+        - "淨倉佔未平倉比"
+        - "Net % OI"
+    custom_extensions:
+      - vendor_name: "AGY_CERTIFIED"
+        data:
+          tier: "certified"
+          owner: "agy-metals"
+          assets: ["XAU", "XAG"]
+          unit: "%"
+          output_json_path: "cot.latest.net_oi_pct.value"
+          tolerance: 0.01
+          null_policy: "strict_null_never_zero"
+          proprietary_boundary: "certified_public_formula"
+
+  - name: "cot_crowding_percentile_3y_5y"
+    label: "CFTC COT Trailing 3Y/5Y Percentile & Crowding Hard Cap"
+    description: "Empirical CDF percentile rank of current Managed Money Net over trailing 156 weeks (3Y) and 260 weeks (5Y), requiring >=80% sample coverage; >=90% triggers hard warning and caps Pillar 3 at <=35.0."
+    expression:
+      dialects:
+        - dialect: "ANSI_SQL"
+          expression: "100.0 * COUNT(CASE WHEN mm_net <= current_mm_net THEN 1 END) / NULLIF(COUNT(mm_net), 0)"
+        - dialect: "PYTHON_STDLIB"
+          expression: "100.0 * sum(v <= cur_net for v in valid_window) / len(valid_window)"
+    ai_context:
+      instructions: "When 3Y or 5Y percentile >= 90.0%, crowding_hard_warning must be true and Pillar 3 score capped at <= 35.0."
+      synonyms:
+        - "COT 擁擠度百分位"
+        - "COT 90% hard cap"
+    custom_extensions:
+      - vendor_name: "AGY_CERTIFIED"
+        data:
+          tier: "certified"
+          owner: "agy-metals"
+          assets: ["XAU", "XAG"]
+          unit: "%"
+          output_json_path: "cot.percentiles.pct_rank_3y.value"
+          tolerance: 0.01
+          reports_per_year: 52
+          min_coverage: 0.80
+          crowding_threshold_pct: 90.0
+          crowding_score_cap: 35.0
+          null_policy: "strict_null_never_zero"
+          proprietary_boundary: "certified_governance_rule"
+
+  - name: "dual_regime_pillar_weights"
+    label: "Option C Dual-Regime 5-Pillar Weights"
+    description: "Differentiated 5-pillar weights for Gold (XAU: 25/25/20/15/15) vs Silver (XAG: 15/30/20/20/15), summing to 1.00, paired with 60D Gold-TIPS10Y Pearson correlation regime detection."
+    expression:
+      dialects:
+        - dialect: "ANSI_SQL"
+          expression: "SUM(dual_regime_model.base_weight) = 1.00"
+        - dialect: "PYTHON_STDLIB"
+          expression: "sum(PILLAR_WEIGHTS[asset].values()) == 1.0"
+    ai_context:
+      instructions: "Silver carries higher weight on industrial/sovereign S&D (30%) and physical microstructure (20%) than Gold (25% / 15%)."
+      synonyms:
+        - "雙機制權重"
+        - "Dual-Regime weights"
+    custom_extensions:
+      - vendor_name: "AGY_CERTIFIED"
+        data:
+          tier: "certified"
+          owner: "agy-metals"
+          assets: ["XAU", "XAG"]
+          unit: "weight"
+          output_json_path: "scorecard.pillars"
+          tolerance: 0.0001
+          xau_weights:
+            macro_opportunity_cost: 0.25
+            sovereign_industrial_sd: 0.25
+            cot_positioning: 0.20
+            physical_microstructure: 0.15
+            cross_asset_aisc: 0.15
+          xag_weights:
+            macro_opportunity_cost: 0.15
+            sovereign_industrial_sd: 0.30
+            cot_positioning: 0.20
+            physical_microstructure: 0.20
+            cross_asset_aisc: 0.15
+          null_policy: "strict_null_never_zero"
+          proprietary_boundary: "certified_weight_contract"
+
+  - name: "aisc_p90_cost_buffer_pct"
+    label: "AISC P90 Cost-Floor Buffer (%)"
+    description: "Percentage buffer of current spot price above the global 90th-percentile All-In Sustaining Cost (AISC P90)."
+    expression:
+      dialects:
+        - dialect: "ANSI_SQL"
+          expression: "((spot_usd_oz / NULLIF(physical_microstructure.aisc_p90_usd_oz, 0)) - 1.0) * 100.0"
+        - dialect: "PYTHON_STDLIB"
+          expression: "(spot_usd_oz / aisc_p90_usd_oz - 1.0) * 100.0"
+    ai_context:
+      instructions: "Measures downside cost-floor cushion without forecasting target prices. Note ~70% of silver is byproduct supply."
+      synonyms:
+        - "AISC P90 成本緩衝"
+        - "礦企成本底線溢價"
+    custom_extensions:
+      - vendor_name: "AGY_CERTIFIED"
+        data:
+          tier: "certified"
+          owner: "agy-metals"
+          assets: ["XAU", "XAG"]
+          unit: "%"
+          output_json_path: "cross_asset_and_aisc.aisc.buffer_above_p90_pct.value"
+          tolerance: 0.01
+          null_policy: "strict_null_never_zero"
+          proprietary_boundary: "certified_public_formula"
