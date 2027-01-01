@@ -28,8 +28,14 @@ import datetime as dt
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import data_guard  # noqa: E402
 
 CFTC_SOCRATA_URL = "https://publicreporting.cftc.gov/resource/72hh-3qpy.json"
 USER_AGENT = "agy-metals/1.0 (https://github.com/f43d/agy-metals)"
@@ -43,6 +49,18 @@ ASSET_CODES = {
 }
 
 MISSING_TOKENS = {"", "-", "--", "NA", "N/A", "n/a", "null", "NULL", "None", "none"}
+
+
+def _parse_now_utc(raw: Optional[str]) -> dt.datetime:
+    if not raw:
+        return dt.datetime.now(dt.timezone.utc)
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    parsed = dt.datetime.fromisoformat(s)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
 
 
 def _nth_weekday(year: int, month: int, weekday: int, n: int) -> dt.date:
@@ -112,6 +130,21 @@ def derive_published_at(report_date: dt.date) -> dt.datetime:
     while pub_date.weekday() >= 5 or is_us_federal_holiday(pub_date):
         pub_date += dt.timedelta(days=1)
     return dt.datetime(pub_date.year, pub_date.month, pub_date.day, 15, 30, 0, tzinfo=NY_TZ)
+
+
+def expected_cftc_release_schedule(now_utc: dt.datetime) -> Tuple[dt.date, dt.datetime, dt.datetime]:
+    """Return (expected_report_tuesday, expected_published_at, grace_prev_cycle_published_at)."""
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=dt.timezone.utc)
+    now_ny = now_utc.astimezone(NY_TZ)
+    # Find most recent Tuesday <= now_ny.date()
+    days_since_tue = (now_ny.date().weekday() - 1) % 7
+    tue = now_ny.date() - dt.timedelta(days=days_since_tue)
+    while derive_published_at(tue) > now_ny:
+        tue -= dt.timedelta(days=7)
+    expected_pub = derive_published_at(tue)
+    prev_pub = derive_published_at(tue - dt.timedelta(days=7))
+    return tue, expected_pub, prev_pub
 
 
 def parse_opt_int(raw: Any) -> Optional[int]:
@@ -187,7 +220,11 @@ def normalize_socrata_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
-def fetch_cftc_cot(asset: str, limit: int = 350) -> Dict[str, Any]:
+def fetch_cftc_cot(
+    asset: str,
+    limit: int = 350,
+    raw_collector: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     import requests
 
     meta = ASSET_CODES.get(asset.upper())
@@ -200,17 +237,70 @@ def fetch_cftc_cot(asset: str, limit: int = 350) -> Dict[str, Any]:
         "$order": "report_date_as_yyyy_mm_dd DESC",
         "$limit": str(limit),
     }
-    try:
-        resp = requests.get(
-            CFTC_SOCRATA_URL,
-            params=params,
-            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
-            timeout=25,
+
+    def _do_get() -> Tuple[bytes, int, Dict[str, str], str, List[Dict[str, Any]]]:
+        try:
+            resp = requests.get(
+                CFTC_SOCRATA_URL,
+                params=params,
+                headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                timeout=25,
+            )
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            raise data_guard.TransientFetchError(f"network_error:{type(exc).__name__}") from exc
+
+        raw_bytes = resp.content if resp.content is not None else resp.text.encode("utf-8")
+        resp_headers = dict(getattr(resp, "headers", {}) or {})
+        ct = resp_headers.get("Content-Type") or resp_headers.get("content-type") or ""
+        status = int(resp.status_code)
+        final_url = getattr(resp, "url", None) or CFTC_SOCRATA_URL
+
+        # Drill C: HTML payload (even 502) fails fast with 0 retries
+        head = raw_bytes[:512].lstrip().lower()
+        if "text/html" in ct.lower() or head.startswith(b"<!doctype html") or head.startswith(b"<html") or b"<html" in head:
+            raise data_guard.NonRetryableFetchError(f"html_payload_instead_of_data:http_{status}")
+
+        if status == 429 or status >= 500:
+            raise data_guard.TransientFetchError(f"http_{status}")
+        if status >= 400:
+            raise data_guard.NonRetryableFetchError(f"http_{status}")
+
+        check = data_guard.validate_payload_and_schema(
+            raw_bytes,
+            content_type=ct or "application/json",
+            required_fields=("report_date_as_yyyy_mm_dd", "cftc_contract_market_code"),
         )
-        resp.raise_for_status()
-        raw_rows = resp.json()
-        if not isinstance(raw_rows, list):
-            raise ValueError("Unexpected Socrata response shape")
+        if not check["is_valid"]:
+            raise data_guard.NonRetryableFetchError(",".join(check["errors"]))
+
+        parsed = check["parsed"]
+        if not isinstance(parsed, list):
+            raise data_guard.NonRetryableFetchError("unexpected_socrata_response_shape")
+
+        return raw_bytes, status, resp_headers, final_url, parsed
+
+    try:
+        raw_bytes, status, resp_headers, final_url, raw_rows = data_guard.fetch_with_retry(_do_get)
+        if raw_collector is not None:
+            raw_collector.append({
+                "source_name": f"cftc_cot_{code}",
+                "raw_bytes": raw_bytes,
+                "http_status": status,
+                "url": final_url,
+                "headers": resp_headers,
+            })
+    except data_guard.NonRetryableFetchError as exc:
+        return {
+            "schema_version": "1.0.0",
+            "asset": "XAU" if code == "088691" else "XAG",
+            "market_code": code,
+            "contract_size_oz": meta["contract_size_oz"],
+            "source": f"CFTC Public Socrata API ({CFTC_SOCRATA_URL})",
+            "fetched_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "is_valid": False,
+            "invalid_reason": f"non_retryable:{exc}",
+            "rows": [],
+        }
     except Exception as exc:
         return {
             "schema_version": "1.0.0",
@@ -247,19 +337,125 @@ def fetch_cftc_cot(asset: str, limit: int = 350) -> Dict[str, Any]:
     }
 
 
-def main() -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Fetch keyless CFTC Disaggregated COT data (strict PIT)")
     parser.add_argument("--asset", required=True, choices=["XAU", "XAG", "GOLD", "SILVER"], help="Metal asset")
     parser.add_argument("--out", required=True, help="Output JSON path (e.g., workspace/XAU/raw_cot.json)")
     parser.add_argument("--limit", type=int, default=350, help="Number of weekly reports to fetch (default: 350, ~6.7y)")
-    args = parser.parse_args()
+    parser.add_argument("--raw-dir", default="data/raw", help="Immutable raw snapshot directory (default: data/raw)")
+    parser.add_argument("--now-utc", default=None, help="Override UTC timestamp (ISO-8601) for freshness gating")
+    parser.add_argument("--allow-degraded", action="store_true", help="Exit 0 even if freshness/quality gate fails")
+    args = parser.parse_args(argv)
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = fetch_cftc_cot(args.asset, limit=args.limit)
+    now_utc = _parse_now_utc(args.now_utc)
+
+    raw_collector: List[Dict[str, Any]] = []
+    payload = fetch_cftc_cot(args.asset, limit=args.limit, raw_collector=raw_collector)
+
+    exp_tue, expected_pub, prev_cycle_pub = expected_cftc_release_schedule(now_utc)
+    rows = payload.get("rows") or []
+    latest_row = rows[-1] if rows else None
+    latest_pub_iso = latest_row.get("published_at") if latest_row else None
+    latest_pub_dt: Optional[dt.datetime] = None
+    if latest_pub_iso:
+        try:
+            latest_pub_dt = dt.datetime.fromisoformat(latest_pub_iso)
+        except ValueError:
+            latest_pub_dt = None
+
+    actual_as_of = latest_pub_dt.date().isoformat() if latest_pub_dt else None
+    grace_expected_as_of = prev_cycle_pub.date().isoformat()
+    snap_as_of = actual_as_of or expected_pub.date().isoformat()
+
+    # Save raw Socrata JSON snapshot under POSIX lock
+    raw_dir = Path(args.raw_dir)
+    lock_path = raw_dir / f".metals_cot_{payload['market_code']}.lock"
+    input_artifacts: List[Dict[str, Any]] = []
+    with data_guard.acquire_snapshot_lock(lock_path):
+        for item in raw_collector:
+            meta = data_guard.save_immutable_snapshot(
+                raw_dir=raw_dir,
+                as_of=snap_as_of,
+                source_name=item["source_name"],
+                raw_bytes=item["raw_bytes"],
+                http_status=item["http_status"],
+                url=item["url"],
+                headers=item.get("headers"),
+                fetched_utc=now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            )
+            input_artifacts.append(meta)
+
+    pit_ok = all(r["published_date"] > r["report_date"] for r in rows) if rows else False
+    within_one_cycle = bool(latest_pub_dt is not None and latest_pub_dt >= prev_cycle_pub)
+
+    quality_checks: List[Dict[str, Any]] = [
+        {
+            "name": "cftc_payload_valid",
+            "passed": bool(payload.get("is_valid")),
+            "detail": "ok" if payload.get("is_valid") else str(payload.get("invalid_reason")),
+        },
+        {
+            "name": "cftc_strict_pit_order",
+            "passed": pit_ok,
+            "detail": "ok" if pit_ok else "pit_violation_or_empty",
+        },
+        {
+            "name": "cftc_release_cycle_freshness",
+            "passed": within_one_cycle,
+            "detail": (
+                f"latest_published_at={latest_pub_iso}, "
+                f"expected_latest={expected_pub.isoformat()}, "
+                f"grace_cutoff={prev_cycle_pub.isoformat()}"
+            ),
+        },
+    ]
+    quality_errors = sum(1 for c in quality_checks if not c["passed"])
+
+    freshness = data_guard.evaluate_freshness(
+        actual_as_of=actual_as_of,
+        expected_as_of=grace_expected_as_of,
+        core_refresh_ok=bool(payload.get("is_valid")),
+        required_field_coverage=1.0 if payload.get("is_valid") else 0.0,
+        min_coverage=0.95,
+        quality_errors=quality_errors,
+    )
+
+    payload["fetched_at_utc"] = now_utc.isoformat()
+    payload["expected_report_date"] = exp_tue.isoformat()
+    payload["expected_published_at"] = expected_pub.isoformat()
+    payload["freshness"] = freshness
+
     out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"[OK] CFTC COT ({payload['asset']}/{payload['market_code']}) written -> {out_path} ({len(payload['rows'])} weeks)")
-    return 0 if payload.get("is_valid") else 2
+
+    data_guard.write_manifest_and_quality(
+        out_dir=out_path.parent,
+        as_of=snap_as_of,
+        input_artifacts=input_artifacts,
+        row_count=len(rows),
+        symbol_count=1,
+        freshness=freshness,
+        quality_checks=quality_checks,
+        calendar_quality="us_federal_holiday_pit",
+        extra={
+            "venue": "CFTC",
+            "asset": payload["asset"],
+            "market_code": payload["market_code"],
+            "expected_published_at": expected_pub.isoformat(),
+            "grace_cutoff_published_at": prev_cycle_pub.isoformat(),
+            "script": "fetch_metals_cot.py",
+        },
+    )
+
+    status_tag = "OK" if freshness["passed"] else ("DEGRADED" if args.allow_degraded else "BLOCKED")
+    print(
+        f"[{status_tag}] CFTC COT ({payload['asset']}/{payload['market_code']}) written -> {out_path} "
+        f"({len(rows)} weeks, freshness={freshness['status']})"
+    )
+    if not freshness["passed"] and not args.allow_degraded:
+        return data_guard.EXIT_DATA_GATE_BLOCKED
+    return data_guard.EXIT_OK
 
 
 if __name__ == "__main__":

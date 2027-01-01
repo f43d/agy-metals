@@ -1,0 +1,73 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Explicit physical unit, currency, and required-column contracts for agy-metals Phase 1 data integrity.",
+  "units": {
+    "price_usd_per_toz": {
+      "field": "price_usd_oz",
+      "currency": "USD",
+      "mass_unit": "troy_oz",
+      "unit": "usd_per_troy_oz"
+    },
+    "price_usd_oz": {
+      "field": "price_usd_oz",
+      "currency": "USD",
+      "mass_unit": "troy_oz",
+      "unit": "usd_per_troy_oz"
+    },
+    "sge_au_cny_per_g": {
+      "asset": "XAU",
+      "symbol": "Au99.99",
+      "currency": "CNY",
+      "mass_unit": "gram",
+      "unit": "cny_per_g",
+      "vat_rate": 0.0
+    },
+    "sge_ag_cny_per_kg": {
+      "asset": "XAG",
+      "symbol": "Ag(T+D)",
+      "currency": "CNY",
+      "mass_unit": "kilogram",
+      "unit": "cny_per_kg",
+      "vat_rate": 0.13
+    },
+    "comex_registered_oz": {
+      "field": "registered_oz",
+      "unit": "troy_oz"
+    },
+    "comex_eligible_oz": {
+      "field": "eligible_oz",
+      "unit": "troy_oz"
+    },
+    "etf_holdings_tonnes": {
+      "field": "latest_tonnes",
+      "unit": "metric_tonnes"
+    }
+  },
+  "comex_inventory": {
+    "unit": "troy_oz",
+    "required_fields": [
+      "unit",
+      "registered_oz",
+      "eligible_oz",
+      "total_oz",
+      "reconciled"
+    ],
+    "require_reconciled": true
+  },
+  "sge": {
+    "XAU": {
+      "symbol": "Au99.99",
+      "unit": "cny_per_g",
+      "currency": "CNY"
+    },
+    "XAG": {
+      "symbol": "Ag(T+D)",
+      "unit": "cny_per_kg",
+      "currency": "CNY"
+    }
+  },
+  "market_history": {
+    "required_columns": ["Close"],
+    "forbidden_fallback_columns": ["Adj Close", "Close_Price", "Last"]
+  }
+}

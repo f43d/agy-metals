@@ -32,10 +32,16 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import data_guard  # noqa: E402
+
 STRUCTURAL_CACHE_PATH = SCRIPT_DIR / "structural_cache.json"
+SCHEMA_CONTRACT_PATH = SCRIPT_DIR / "schema_contract.json"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 CME_URLS = {
@@ -47,6 +53,73 @@ SPDR_API_URL = "https://api.spdrgoldshares.com/api/v1/historical-archive"
 SPDR_CSV_URL = "https://www.spdrgoldshares.com/assets/dynamic/GLD/GLD_US_archive_EN.csv"
 ISHARES_SLV_URL = "https://www.ishares.com/us/products/239855/ishares-silver-trust-fund"
 TROY_OZ_PER_METRIC_TONNE = 32150.746568628
+
+
+def _parse_now_utc(raw: Optional[str]) -> dt.datetime:
+    if not raw:
+        return dt.datetime.now(dt.timezone.utc)
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    parsed = dt.datetime.fromisoformat(s)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def load_schema_contract() -> Dict[str, Any]:
+    if SCHEMA_CONTRACT_PATH.exists():
+        try:
+            return json.loads(SCHEMA_CONTRACT_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def validate_physical_unit_contract(
+    comex: Dict[str, Any],
+    sge: Dict[str, Any],
+    etf: Dict[str, Any],
+    asset: str,
+    contract: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    """Enforce schema_contract.json unit, currency, and reconciliation invariants."""
+    cfg = contract if contract is not None else load_schema_contract()
+    errors: List[str] = []
+
+    comex_cfg = cfg.get("comex_inventory") or {"unit": "troy_oz", "require_reconciled": True}
+    expected_comex_unit = comex_cfg.get("unit", "troy_oz")
+    if comex.get("is_valid"):
+        actual_unit = comex.get("unit")
+        if actual_unit != expected_comex_unit:
+            errors.append(
+                f"comex_unit_mismatch:actual={actual_unit!r},expected={expected_comex_unit!r}"
+            )
+        if comex_cfg.get("require_reconciled", True) and comex.get("reconciled") is False:
+            errors.append("comex_inventory_not_reconciled")
+    elif comex.get("reconciled") is False:
+        errors.append("comex_inventory_not_reconciled")
+
+    sge_cfg = (cfg.get("sge") or {}).get(asset) or {
+        "unit": "cny_per_g" if asset == "XAU" else "cny_per_kg",
+    }
+    expected_sge_unit = sge_cfg.get("unit")
+    if sge.get("is_valid") and expected_sge_unit:
+        actual_sge_unit = sge.get("unit")
+        if actual_sge_unit != expected_sge_unit:
+            errors.append(
+                f"sge_unit_mismatch:{asset}:actual={actual_sge_unit!r},expected={expected_sge_unit!r}"
+            )
+
+    if etf.get("is_valid"):
+        etf_unit = etf.get("unit")
+        expected_etf_unit = ((cfg.get("units") or {}).get("etf_holdings_tonnes") or {}).get("unit", "metric_tonnes")
+        if etf_unit is not None and etf_unit != expected_etf_unit:
+            errors.append(
+                f"etf_unit_mismatch:actual={etf_unit!r},expected={expected_etf_unit!r}"
+            )
+
+    return errors
 
 
 def _safe_float(raw: Any) -> Optional[float]:
@@ -210,33 +283,93 @@ def parse_comex_inventory_bytes(data: bytes, asset: str) -> Dict[str, Any]:
     }
 
 
-def fetch_comex_inventory(asset: str) -> Dict[str, Any]:
+def _check_workbook_response(
+    raw_bytes: bytes,
+    status_code: int,
+    content_type: str = "",
+) -> bytes:
+    """Fail-fast on HTML (even 502) or empty/non-workbook responses with 0 retries."""
+    ct_lower = (content_type or "").lower()
+    fmt = _detect_workbook_format(raw_bytes)
+    if fmt == "html" or "text/html" in ct_lower:
+        raise data_guard.NonRetryableFetchError(f"html_payload_instead_of_workbook:http_{status_code}")
+    if status_code == 429 or status_code >= 500:
+        raise data_guard.TransientFetchError(f"http_{status_code}")
+    if status_code >= 400:
+        raise data_guard.NonRetryableFetchError(f"http_{status_code}")
+    if fmt == "empty":
+        raise data_guard.NonRetryableFetchError("empty_payload")
+    if fmt not in ("xls", "xlsx"):
+        raise data_guard.NonRetryableFetchError(f"non_workbook_response:{fmt}")
+    return raw_bytes
+
+
+def fetch_comex_inventory(
+    asset: str,
+    raw_collector: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     url = CME_URLS[asset]
     data: Optional[bytes] = None
+    http_status = 200
+    resp_headers: Dict[str, str] = {}
     last_err = None
 
-    # Primary: curl_cffi Chrome TLS impersonation (bypasses CME Akamai bot wall)
-    try:
+    def _fetch_via_cffi() -> Tuple[bytes, int, Dict[str, str]]:
         from curl_cffi import requests as cffi_requests
 
         resp = cffi_requests.get(url, impersonate="chrome", timeout=25)
-        if resp.status_code == 200 and resp.content:
-            data = resp.content
-        else:
-            last_err = f"curl_cffi_http_{resp.status_code}"
+        raw = resp.content or b""
+        hdrs = dict(getattr(resp, "headers", {}) or {})
+        ct = hdrs.get("Content-Type") or hdrs.get("content-type") or ""
+        checked = _check_workbook_response(raw, int(resp.status_code), ct)
+        return checked, int(resp.status_code), hdrs
+
+    def _fetch_via_requests() -> Tuple[bytes, int, Dict[str, str]]:
+        import requests
+
+        try:
+            resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=20)
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            raise data_guard.TransientFetchError(f"network_error:{type(exc).__name__}") from exc
+        raw = resp.content or b""
+        hdrs = dict(getattr(resp, "headers", {}) or {})
+        ct = hdrs.get("Content-Type") or hdrs.get("content-type") or ""
+        checked = _check_workbook_response(raw, int(resp.status_code), ct)
+        return checked, int(resp.status_code), hdrs
+
+    # Primary: curl_cffi Chrome TLS impersonation (bypasses CME Akamai bot wall)
+    try:
+        data, http_status, resp_headers = data_guard.fetch_with_retry(_fetch_via_cffi)
+    except ImportError:
+        last_err = "curl_cffi_not_installed"
+    except data_guard.NonRetryableFetchError as exc:
+        # Drill C: HTML 502 or non-workbook fails fast with 0 retries and no silent fallback
+        return {
+            "source": url,
+            "is_valid": False,
+            "invalid_reason": f"non_retryable:{exc}",
+            "report_date": None,
+            "registered_oz": None,
+            "eligible_oz": None,
+            "total_oz": None,
+        }
     except Exception as exc:
         last_err = f"curl_cffi_{type(exc).__name__}"
 
-    # Fallback: plain requests
+    # Fallback: plain requests (only when curl_cffi unavailable or transient error)
     if data is None:
         try:
-            import requests
-
-            resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=20)
-            if resp.status_code == 200 and resp.content:
-                data = resp.content
-            else:
-                last_err = f"requests_http_{resp.status_code}"
+            data, http_status, resp_headers = data_guard.fetch_with_retry(_fetch_via_requests)
+        except data_guard.NonRetryableFetchError as exc:
+            return {
+                "source": url,
+                "is_valid": False,
+                "invalid_reason": f"non_retryable:{exc}",
+                "report_date": None,
+                "registered_oz": None,
+                "eligible_oz": None,
+                "total_oz": None,
+            }
         except Exception as exc:
             last_err = f"requests_{type(exc).__name__}"
 
@@ -250,10 +383,21 @@ def fetch_comex_inventory(asset: str) -> Dict[str, Any]:
             "eligible_oz": None,
             "total_oz": None,
         }
+
+    if raw_collector is not None:
+        raw_collector.append({
+            "source_name": f"comex_{asset.lower()}_stocks_xls",
+            "raw_bytes": data,
+            "http_status": http_status,
+            "url": url,
+            "headers": resp_headers,
+        })
     return parse_comex_inventory_bytes(data, asset)
 
 
-def fetch_spdr_gld_tonnes() -> Dict[str, Any]:
+def fetch_spdr_gld_tonnes(
+    raw_collector: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     """Fetch SPDR Gold Shares (GLD) physical tonnes via api.spdrgoldshares.com + CSV fallback."""
     import requests
 
@@ -263,7 +407,15 @@ def fetch_spdr_gld_tonnes() -> Dict[str, Any]:
     # Primary: api.spdrgoldshares.com
     try:
         resp = requests.get(SPDR_API_URL, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}, timeout=20)
-        if resp.status_code == 200:
+        if resp.status_code == 200 and resp.content:
+            if raw_collector is not None:
+                raw_collector.append({
+                    "source_name": "spdr_gld_api",
+                    "raw_bytes": resp.content,
+                    "http_status": int(resp.status_code),
+                    "url": SPDR_API_URL,
+                    "headers": dict(getattr(resp, "headers", {}) or {}),
+                })
             payload = resp.json()
             records = payload if isinstance(payload, list) else (payload.get("data") or payload.get("records") or [])
             for rec in records:
@@ -288,6 +440,14 @@ def fetch_spdr_gld_tonnes() -> Dict[str, Any]:
         try:
             resp = requests.get(SPDR_CSV_URL, headers={"User-Agent": USER_AGENT}, timeout=25)
             resp.raise_for_status()
+            if raw_collector is not None and resp.content:
+                raw_collector.append({
+                    "source_name": "spdr_gld_csv",
+                    "raw_bytes": resp.content,
+                    "http_status": int(resp.status_code),
+                    "url": SPDR_CSV_URL,
+                    "headers": dict(getattr(resp, "headers", {}) or {}),
+                })
             lines = [ln for ln in resp.text.splitlines() if ln.strip()]
             header_idx = next((i for i, ln in enumerate(lines[:15]) if "Date" in ln and "Tonnes" in ln), None)
             if header_idx is not None:
@@ -311,6 +471,7 @@ def fetch_spdr_gld_tonnes() -> Dict[str, Any]:
             return {
                 "ticker": "GLD",
                 "source": source_used,
+                "unit": "metric_tonnes",
                 "is_valid": False,
                 "invalid_reason": f"fetch_error:{type(exc).__name__}",
                 "latest_tonnes": None,
@@ -321,6 +482,7 @@ def fetch_spdr_gld_tonnes() -> Dict[str, Any]:
         return {
             "ticker": "GLD",
             "source": source_used,
+            "unit": "metric_tonnes",
             "is_valid": False,
             "invalid_reason": "empty_gld_tonnage_series",
             "latest_tonnes": None,
@@ -332,6 +494,7 @@ def fetch_spdr_gld_tonnes() -> Dict[str, Any]:
     return {
         "ticker": "GLD",
         "source": source_used,
+        "unit": "metric_tonnes",
         "is_valid": True,
         "invalid_reason": None,
         "as_of": ordered[-1]["date"],
@@ -340,13 +503,23 @@ def fetch_spdr_gld_tonnes() -> Dict[str, Any]:
     }
 
 
-def fetch_ishares_slv_tonnes() -> Dict[str, Any]:
+def fetch_ishares_slv_tonnes(
+    raw_collector: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     """Fetch iShares Silver Trust (SLV) physical holdings from iShares product page or yfinance cross-check."""
     import requests
 
     try:
         resp = requests.get(ISHARES_SLV_URL, headers={"User-Agent": USER_AGENT}, timeout=20)
         if resp.status_code == 200:
+            if raw_collector is not None and resp.content:
+                raw_collector.append({
+                    "source_name": "ishares_slv_html",
+                    "raw_bytes": resp.content,
+                    "http_status": int(resp.status_code),
+                    "url": ISHARES_SLV_URL,
+                    "headers": dict(getattr(resp, "headers", {}) or {}),
+                })
             text = resp.text
             # iShares product page embeds Tonnes in Trust / Ounces in Trust
             m_tonnes = re.search(r"Tonnes in Trust[^0-9]{0,120}([0-9,]+(?:\.[0-9]+)?)", text, re.IGNORECASE)
@@ -361,6 +534,7 @@ def fetch_ishares_slv_tonnes() -> Dict[str, Any]:
                 return {
                     "ticker": "SLV",
                     "source": ISHARES_SLV_URL,
+                    "unit": "metric_tonnes",
                     "is_valid": True,
                     "invalid_reason": None,
                     "as_of": dt.date.today().isoformat(),
@@ -375,6 +549,7 @@ def fetch_ishares_slv_tonnes() -> Dict[str, Any]:
     return {
         "ticker": "SLV",
         "source": ISHARES_SLV_URL,
+        "unit": "metric_tonnes",
         "is_valid": False,
         "invalid_reason": "slv_tonnage_unavailable",
         "as_of": None,
@@ -384,7 +559,10 @@ def fetch_ishares_slv_tonnes() -> Dict[str, Any]:
     }
 
 
-def fetch_sge_series(asset: str) -> Dict[str, Any]:
+def fetch_sge_series(
+    asset: str,
+    raw_collector: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     """Fetch Shanghai Gold Exchange (SGE) daily series via AkShare.
 
     Gold:   Au99.99 (CNY/gram, 0% VAT on SGE standard bullion)
@@ -428,6 +606,14 @@ def fetch_sge_series(asset: str) -> Dict[str, Any]:
                 "invalid_reason": "no_valid_sge_rows",
                 "series": [],
             }
+        if raw_collector is not None:
+            raw_collector.append({
+                "source_name": f"sge_{asset.lower()}_{symbol.replace('(', '_').replace(')', '').replace('+', 'p')}",
+                "raw_bytes": json.dumps(rows, ensure_ascii=False).encode("utf-8"),
+                "http_status": 200,
+                "url": f"akshare://spot_hist_sge/{symbol}",
+                "headers": {},
+            })
         return {
             "symbol": symbol,
             "unit": unit,
@@ -464,36 +650,135 @@ def load_structural_cache(asset: str) -> Dict[str, Any]:
     }
 
 
-def main() -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Fetch free physical microstructure & structural cache for Gold/Silver")
     parser.add_argument("--asset", required=True, choices=["XAU", "XAG"], help="Metal asset (XAU or XAG)")
     parser.add_argument("--out", required=True, help="Output JSON path (e.g., workspace/XAU/raw_physical.json)")
-    args = parser.parse_args()
+    parser.add_argument("--raw-dir", default="data/raw", help="Immutable raw snapshot directory (default: data/raw)")
+    parser.add_argument("--now-utc", default=None, help="Override UTC timestamp (ISO-8601) for freshness gating")
+    parser.add_argument("--allow-degraded", action="store_true", help="Exit 0 even if freshness/quality/contract gate fails")
+    args = parser.parse_args(argv)
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    now_utc = _parse_now_utc(args.now_utc)
+    expected_as_of, calendar_quality = data_guard.compute_expected_as_of(now_utc, venue="COMEX")
 
-    comex = fetch_comex_inventory(args.asset)
-    etf = fetch_spdr_gld_tonnes() if args.asset == "XAU" else fetch_ishares_slv_tonnes()
-    sge = fetch_sge_series(args.asset)
+    raw_collector: List[Dict[str, Any]] = []
+    comex = fetch_comex_inventory(args.asset, raw_collector=raw_collector)
+    etf = fetch_spdr_gld_tonnes(raw_collector=raw_collector) if args.asset == "XAU" else fetch_ishares_slv_tonnes(raw_collector=raw_collector)
+    sge = fetch_sge_series(args.asset, raw_collector=raw_collector)
     structural = load_structural_cache(args.asset)
+
+    # Determine actual_as_of from COMEX / ETF / SGE
+    candidate_dates = [
+        d for d in (
+            comex.get("report_date"),
+            etf.get("as_of"),
+            (sge.get("latest") or {}).get("date"),
+        )
+        if d
+    ]
+    actual_as_of = max(str(d)[:10] for d in candidate_dates) if candidate_dates else None
+    snap_as_of = actual_as_of or expected_as_of
+
+    # Save immutable raw snapshots under POSIX lock
+    raw_dir = Path(args.raw_dir)
+    lock_path = raw_dir / f".metals_physical_{args.asset.lower()}.lock"
+    input_artifacts: List[Dict[str, Any]] = []
+    with data_guard.acquire_snapshot_lock(lock_path):
+        for item in raw_collector:
+            meta = data_guard.save_immutable_snapshot(
+                raw_dir=raw_dir,
+                as_of=snap_as_of,
+                source_name=item["source_name"],
+                raw_bytes=item["raw_bytes"],
+                http_status=item["http_status"],
+                url=item["url"],
+                headers=item.get("headers"),
+                fetched_utc=now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            )
+            input_artifacts.append(meta)
+
+    # Quality & schema contract checks
+    unit_errors = validate_physical_unit_contract(comex, sge, etf, args.asset)
+    comex_reason = str(comex.get("invalid_reason") or "")
+    comex_non_workbook = (
+        "non_workbook_response" in comex_reason
+        or "html_payload" in comex_reason
+        or comex_reason.startswith("non_retryable:")
+    )
+    comex_unreconciled = comex.get("reconciled") is False
+
+    quality_checks: List[Dict[str, Any]] = [
+        {
+            "name": "physical_unit_contract",
+            "passed": len(unit_errors) == 0,
+            "detail": "ok" if not unit_errors else "; ".join(unit_errors),
+        },
+        {
+            "name": "comex_reconciled",
+            "passed": not comex_unreconciled,
+            "detail": "ok" if not comex_unreconciled else f"reconcile_diff_oz={comex.get('reconcile_diff_oz')}",
+        },
+        {
+            "name": "comex_valid_workbook",
+            "passed": not comex_non_workbook,
+            "detail": "ok" if not comex_non_workbook else comex_reason,
+        },
+    ]
+
+    quality_errors = sum(1 for c in quality_checks if not c["passed"])
+    valid_sources = sum(1 for s in (comex, etf, sge) if s.get("is_valid"))
+    coverage = valid_sources / 3.0
+    core_refresh_ok = bool(comex.get("is_valid")) and not comex_unreconciled and not comex_non_workbook
+
+    freshness = data_guard.evaluate_freshness(
+        actual_as_of=actual_as_of,
+        expected_as_of=expected_as_of,
+        core_refresh_ok=core_refresh_ok,
+        required_field_coverage=coverage,
+        min_coverage=0.33,
+        quality_errors=quality_errors,
+    )
 
     payload = {
         "schema_version": "1.0.0",
         "asset": args.asset,
-        "fetched_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "as_of": dt.date.today().isoformat(),
+        "fetched_at_utc": now_utc.isoformat(),
+        "as_of": snap_as_of,
+        "expected_as_of": expected_as_of,
+        "freshness": freshness,
         "comex_inventory": comex,
         "etf_holdings": etf,
         "sge": sge,
         "structural_cache": structural,
     }
     out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(
-        f"[OK] Physical ({args.asset}) written -> {out_path} "
-        f"(COMEX={comex.get('is_valid')}, ETF={etf.get('is_valid')}, SGE={sge.get('is_valid')})"
+
+    row_count = len(etf.get("series") or []) + len(sge.get("series") or []) + (1 if comex.get("is_valid") else 0)
+    data_guard.write_manifest_and_quality(
+        out_dir=out_path.parent,
+        as_of=snap_as_of,
+        input_artifacts=input_artifacts,
+        row_count=row_count,
+        symbol_count=3,
+        freshness=freshness,
+        quality_checks=quality_checks,
+        calendar_quality=calendar_quality,
+        extra={"venue": "COMEX", "asset": args.asset, "script": "fetch_metals_physical.py"},
     )
-    return 0
+
+    blocked = comex_unreconciled or comex_non_workbook or len(unit_errors) > 0 or not freshness["passed"]
+    status_tag = "OK" if not blocked else ("DEGRADED" if args.allow_degraded else "BLOCKED")
+    print(
+        f"[{status_tag}] Physical ({args.asset}) written -> {out_path} "
+        f"(COMEX={comex.get('is_valid')}, reconciled={comex.get('reconciled')}, "
+        f"ETF={etf.get('is_valid')}, SGE={sge.get('is_valid')}, freshness={freshness['status']})"
+    )
+    if blocked and not args.allow_degraded:
+        return data_guard.EXIT_DATA_GATE_BLOCKED
+    return data_guard.EXIT_OK
 
 
 if __name__ == "__main__":
